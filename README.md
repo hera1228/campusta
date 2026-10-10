@@ -218,7 +218,7 @@ similarity = cosine_similarity(
 ### 2. 채팅 요약 응답 구조 불안정 문제
 
 #### 문제
-채팅방 대화에서 약속 장소, 시간, 비용을 추출하는 `getSummary` API를 구현하는 과정에서, 외부 API 응답 형식이 일정하지 않아 후처리 오류가 발생했습니다.
+채팅방 대화에서 약속 장소, 시간, 비용을 추출하는 `getSummary` API를 구현하는 과정에서, LLM 응답 형식이 일정하지 않아 후처리 중 파싱 오류가 발생했습니다.
 
 #### 원인
 초기에는 외부 API 응답이 항상 `place`, `time`, `cost` 필드를 포함한 JSON 형식일 것이라고 가정하고 바로 파싱했습니다.  
@@ -230,94 +230,78 @@ similarity = cosine_similarity(
 
 #### 수정 전 코드
 ```python
-def get_summary(request):
-    body = json.loads(request.body)
-    user_id = body["user_id"]
-    room_id = body["room_id"]
+completion = client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[
+        {"role": "system", "content": system_prompt},
+        {"role": "user", "content": user_prompt},
+    ],
+)
 
-    chat_text = get_chat_text(room_id)
-
-    response = client.responses.create(
-        model="gpt-4.1-mini",
-        input=f"""
-다음 채팅 내용을 보고 장소, 시간, 비용을 요약해줘.
-채팅:
-{chat_text}
-"""
-    )
-
-    response_text = response.output_text
-    summary = json.loads(response_text)
-
-    return JsonResponse({
-        "place": summary["place"],
-        "time": summary["time"],
-        "cost": summary["cost"]
-    })
+ai_response = completion.choices[0].message.content
+summary_data = json.loads(ai_response)  # 응답이 항상 올바른 JSON이라고 가정
+return JsonResponse(summary_data)
 ```
 
 #### 해결
-응답 형식을 `place`, `time`, `cost`만 포함한 JSON으로 고정하고, 파싱 후 필수 필드 검증 로직을 추가했습니다.
+처음에는 JSON 모드(response_format={"type": "json_object"})를 적용했지만, JSON 모드는 응답이 JSON 형식인지만 보장해 필드명이 바뀌거나 누락된 응답은 막지 못했습니다. 이후 응답 형식을 스키마로 강제하고 검증 로직을 추가하는 방식으로 개선했습니다.
 
-#### 수정 후 코드
+1. **Structured Outputs(JSON Schema, strict)**로 place, time, cost 세 필드와 값의 타입(문자열 또는 null)을 API 수준에서 강제했습니다.
+2. 대화에 정보가 없으면 값을 지어내지 않도록 null을 허용했습니다.
+3. 파싱 실패와 필수 필드 누락을 검증하고, 실패하면 1회 재요청합니다.
+4. 최종 실패 시에도 동일한 구조(null 값)로 반환해 화면 오류를 막고, 실패 건은 로그로 남깁니다.
+
 ```python
-client = OpenAI(api_key=settings.OPEN_API_KEY)
+SUMMARY_KEYS = ("place", "time", "cost")
 
-def get_summary(request):
-    body = json.loads(request.body)
-    user_id = body["user_id"]
-    room_id = body["room_id"]
+# place/time/cost 세 필드만 허용, 값은 문자열 또는 null
+SUMMARY_SCHEMA = {
+    "name": "chat_summary",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {key: {"type": ["string", "null"]} for key in SUMMARY_KEYS},
+        "required": list(SUMMARY_KEYS),
+        "additionalProperties": False,
+    },
+}
 
-    chat_text = get_chat_text(room_id)
 
-    response = client.responses.create(
-        model="gpt-4.1-mini",
-        input=f"""
-다음 채팅 내용을 요약하라.
+def summarize_chat(chat_history_str, max_retries=1):
+    """대화에서 장소, 시간, 비용을 추출한다. 검증 실패 시 재요청하고, 최종 실패 시 None을 반환한다."""
+    for attempt in range(1, max_retries + 2):
+        completion = client.chat.completions.create(
+            model="gpt-4o-mini",
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            response_format={"type": "json_schema", "json_schema": SUMMARY_SCHEMA},
+        )
+        ai_response = completion.choices[0].message.content
 
-반드시 아래 JSON 형식으로만 반환하라.
-설명 문장, 마크다운, 코드블록은 절대 포함하지 마라.
+        # 1) JSON 파싱 검증
+        try:
+            summary = json.loads(ai_response)
+        except (json.JSONDecodeError, TypeError):
+            print(f"[getSummary] JSON 파싱 실패 (시도 {attempt})")
+            continue
 
-{{
-  "place": "string",
-  "time": "string",
-  "cost": "string"
-}}
+        # 2) 필수 필드 검증
+        missing = [key for key in SUMMARY_KEYS if key not in summary]
+        if missing:
+            print(f"[getSummary] 필수 필드 누락 {missing} (시도 {attempt})")
+            continue
 
-채팅:
-{chat_text}
-"""
-    )
+        return {key: summary[key] for key in SUMMARY_KEYS}
 
-    response_text = response.output_text.strip()
-
-    if response_text.startswith("```json"):
-        response_text = response_text.replace("```json", "", 1).strip()
-    if response_text.endswith("```"):
-        response_text = response_text[:-3].strip()
-
-    try:
-        summary = json.loads(response_text)
-    except json.JSONDecodeError:
-        return JsonResponse({"error": "Invalid summary format"}, status=500)
-
-    required_keys = ["place", "time", "cost"]
-    for key in required_keys:
-        if key not in summary:
-            return JsonResponse({"error": f"Missing field: {key}"}, status=500)
-
-    return JsonResponse({
-        "place": summary["place"],
-        "time": summary["time"],
-        "cost": summary["cost"]
-    })
+    return None
 ```
 
 #### 결과
-- 채팅 요약 API의 응답 안정성 향상
-- 장소, 시간, 비용 정보를 후속 로직에서 일관되게 활용 가능
-- 파싱 오류 감소 및 기능 안정화
-
+- 응답이 항상 place, time, cost 세 필드를 가진 동일한 구조로 반환되어, 프론트엔드에서 별도 예외 처리 없이 사용 가능
+- 대화에서 합의되지 않은 항목은 null로 반환되어, 값이 임의로 생성되지 않음
+- 검증 실패 시 재요청과 기본값 반환으로 요약 기능이 중단되지 않음
 ---
 
 ## 📈 성과
